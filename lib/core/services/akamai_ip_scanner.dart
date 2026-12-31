@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
 /// Result of an Akamai IP port scan
 class AkamaiScanResult {
@@ -35,10 +37,25 @@ class AkamaiScanConfig {
   final Duration timeout;
   final int maxWorkers;
 
+  /// Sent when [sni] is empty. Dart cannot omit SNI and would send the IP.
+  static const defaultSni = 'a248.e.akamai.net';
+
+  /// SNI to send, the same one used in ShirOKhorshid.
+  final String sni;
+
+  /// Stop once this many addresses passed (0 = scan everything).
+  final int stopAfter;
+
+  /// Trusted roots; null uses the system roots.
+  final SecurityContext? securityContext;
+
   const AkamaiScanConfig({
     this.port = 443,
-    this.timeout = const Duration(seconds: 2),
-    this.maxWorkers = 100,
+    this.timeout = const Duration(seconds: 4),
+    this.maxWorkers = 8,
+    this.sni = '',
+    this.stopAfter = 30,
+    this.securityContext,
   });
 
   AkamaiScanConfig copyWith({
@@ -50,6 +67,9 @@ class AkamaiScanConfig {
       port: port ?? this.port,
       timeout: timeout ?? this.timeout,
       maxWorkers: maxWorkers ?? this.maxWorkers,
+      sni: sni,
+      stopAfter: stopAfter,
+      securityContext: securityContext,
     );
   }
 }
@@ -67,42 +87,40 @@ class AkamaiIpScanner {
     _cancelled = true;
   }
 
-  /// Fast TCP connect test — connect and immediately destroy
+  /// Names ShirOKhorshid's core accepts on a fronting certificate.
+  static const _akamaiNames = [
+    'a248.e.akamai.net',
+    'a.akamaized.net',
+    'a.akamaized-staging.net',
+    'a.akamaihd.net',
+    'a.akamaihd-staging.net',
+    'www.akamai.com',
+  ];
+
+  String get _sni =>
+      config.sni.isEmpty ? AkamaiScanConfig.defaultSni : config.sni;
+
+  /// TCP connect, TLS handshake, then certificate check
   Future<AkamaiScanResult> testPort(String ip) async {
     final stopwatch = Stopwatch()..start();
-
     try {
-      final socket = await Socket.connect(
-        ip,
-        config.port,
-        timeout: config.timeout,
-      );
-
-      stopwatch.stop();
+      final first = await _handshake(ip, _sni);
       final latency = stopwatch.elapsedMilliseconds.toDouble();
-
-      // Immediately destroy — no TLS, no HTTP, pure port check
-      socket.destroy();
-
+      final names = certificateNames(first.der);
+      final matches = [_sni, ip, ..._akamaiNames]
+          .where((n) => names.any((p) => _matches(p, n)));
+      var ok = matches.isNotEmpty;
+      // Dart ties verification to the SNI, so when the first handshake did not
+      // verify, check the chain with a second one for the matched name.
+      if (ok && !first.trusted) {
+        ok = (await _handshake(ip, matches.first)).trusted;
+      }
       return AkamaiScanResult(
         ip: ip,
         port: config.port,
-        isOpen: true,
+        isOpen: ok,
         latencyMs: latency,
-      );
-    } on SocketException catch (e) {
-      return AkamaiScanResult(
-        ip: ip,
-        port: config.port,
-        isOpen: false,
-        errorMessage: e.message,
-      );
-    } on TimeoutException {
-      return AkamaiScanResult(
-        ip: ip,
-        port: config.port,
-        isOpen: false,
-        errorMessage: 'Connection timed out',
+        errorMessage: ok ? null : 'Certificate not accepted',
       );
     } catch (e) {
       return AkamaiScanResult(
@@ -112,6 +130,76 @@ class AkamaiIpScanner {
         errorMessage: e.toString(),
       );
     }
+  }
+
+  Future<({Uint8List der, bool trusted})> _handshake(
+      String ip, String host) async {
+    final raw = await Socket.connect(ip, config.port, timeout: config.timeout);
+    SecureSocket? tls;
+    var trusted = true;
+    try {
+      tls = await SecureSocket.secure(
+        raw,
+        host: host,
+        context: config.securityContext,
+        onBadCertificate: (_) {
+          trusted = false;
+          return true;
+        },
+      ).timeout(config.timeout);
+      return (der: tls.peerCertificate!.der, trusted: trusted);
+    } finally {
+      tls?.destroy();
+      raw.destroy();
+    }
+  }
+
+  static bool _matches(String pattern, String name) {
+    if (!pattern.startsWith('*.')) return pattern == name;
+    final dot = name.indexOf('.');
+    return dot > 0 && name.substring(dot) == pattern.substring(1);
+  }
+
+  /// DNS and IPv4 entries of a DER certificate's subjectAltName
+  static List<String> certificateNames(Uint8List der) {
+    var i = 0;
+    // Reads one tag-length header and leaves i at the start of the value.
+    (int, int) header() {
+      final tag = der[i++];
+      var length = der[i++];
+      if (length > 0x80) {
+        var n = length & 0x7f;
+        length = 0;
+        while (n-- > 0) {
+          length = (length << 8) | der[i++];
+        }
+      }
+      return (tag, length);
+    }
+
+    const oid = [0x06, 0x03, 0x55, 0x1d, 0x11];
+    for (var at = 0; at + oid.length < der.length; at++) {
+      if (List.generate(5, (k) => der[at + k] == oid[k]).contains(false)) {
+        continue;
+      }
+      i = at + oid.length;
+      var (tag, length) = header();
+      if (tag == 0x01) {
+        i += length; // "critical" flag
+        header();
+      }
+      final (_, total) = header();
+      final end = i + total;
+      final names = <String>[];
+      while (i < end) {
+        final (type, size) = header();
+        final value = der.sublist(i, i += size);
+        if (type == 0x82) names.add(String.fromCharCodes(value).toLowerCase());
+        if (type == 0x87 && size == 4) names.add(value.join('.'));
+      }
+      return names;
+    }
+    return [];
   }
 
   /// Parse IP ranges and individual IPs from input text
@@ -139,7 +227,7 @@ class AkamaiIpScanner {
       }
     }
 
-    return ips;
+    return ips.toSet().toList();
   }
 
   /// Generate list of IPs from a subnet in CIDR notation
@@ -219,58 +307,41 @@ class AkamaiIpScanner {
       return;
     }
 
-    int completed = 0;
-    int openCount = 0;
-    final total = ips.length;
+    var next = 0;
+    var completed = 0;
     final results = <AkamaiScanResult>[];
+    final order = List.of(ips)..shuffle();
+    final random = Random();
+    bool done() =>
+        _cancelled ||
+        controller.isClosed ||
+        (config.stopAfter > 0 && results.length >= config.stopAfter);
 
-    // Create batches for controlled concurrency
-    final batches = <List<String>>[];
-    for (var i = 0; i < ips.length; i += config.maxWorkers) {
-      batches.add(
-        ips.sublist(
-          i,
-          i + config.maxWorkers > ips.length
-              ? ips.length
-              : i + config.maxWorkers,
-        ),
-      );
+    Future<void> worker() async {
+      while (!done() && next < order.length) {
+        final ip = order[next++];
+        await Future.delayed(Duration(milliseconds: random.nextInt(250)));
+        final result = await testPort(ip);
+        if (done()) return;
+        completed++;
+        if (result.isOpen) results.add(result);
+        controller.add(AkamaiScanProgress(
+          result: result,
+          completed: completed,
+          total: ips.length,
+          openCount: results.length,
+          openIps: List.unmodifiable(results),
+        ));
+      }
     }
 
     try {
-      for (final batch in batches) {
-        if (controller.isClosed || _cancelled) break;
-
-        // Run batch in parallel
-        final futures = batch.map((ip) => testPort(ip));
-        final batchResults = await Future.wait(futures);
-
-        for (final result in batchResults) {
-          if (controller.isClosed || _cancelled) break;
-
-          completed++;
-          if (result.isOpen) {
-            openCount++;
-            results.add(result);
-          }
-
-          controller.add(AkamaiScanProgress(
-            result: result,
-            completed: completed,
-            total: total,
-            openCount: openCount,
-            openIps: List.unmodifiable(results),
-          ));
-        }
-      }
+      await Future.wait(
+          List.generate(max(1, config.maxWorkers), (_) => worker()));
     } catch (e) {
-      if (!controller.isClosed) {
-        controller.addError(e);
-      }
+      if (!controller.isClosed) controller.addError(e);
     } finally {
-      if (!controller.isClosed) {
-        await controller.close();
-      }
+      if (!controller.isClosed) await controller.close();
     }
   }
 }
