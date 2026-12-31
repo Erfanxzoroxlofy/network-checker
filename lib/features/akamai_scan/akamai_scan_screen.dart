@@ -1016,9 +1016,12 @@ class _SettingsDialogState extends State<_SettingsDialog> {
   late TextEditingController _timeoutController;
   late TextEditingController _workersController;
 
+  late TextEditingController _sniController;
+
   @override
   void initState() {
     super.initState();
+    _sniController = TextEditingController(text: widget.initialConfig.sni);
     _portController = TextEditingController(text: widget.initialConfig.port.toString());
     _timeoutController = TextEditingController(text: widget.initialConfig.timeout.inSeconds.toString());
     _workersController = TextEditingController(text: widget.initialConfig.maxWorkers.toString());
@@ -1026,6 +1029,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
 
   @override
   void dispose() {
+    _sniController.dispose();
     _portController.dispose();
     _timeoutController.dispose();
     _workersController.dispose();
@@ -1064,7 +1068,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                       keyboardType: TextInputType.number,
                       decoration: const InputDecoration(
                         labelText: 'Timeout (s)',
-                        hintText: '2',
+                        hintText: '4',
                       ),
                     ),
                   ),
@@ -1072,11 +1076,18 @@ class _SettingsDialogState extends State<_SettingsDialog> {
               ),
               const SizedBox(height: 12),
               TextField(
+                controller: _sniController,
+                decoration: const InputDecoration(
+                  labelText: 'SNI (empty = a248.e.akamai.net)',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
                 controller: _workersController,
                 keyboardType: TextInputType.number,
                 decoration: const InputDecoration(
                   labelText: 'Concurrent Workers',
-                  hintText: '100',
+                  hintText: '8',
                 ),
               ),
             ],
@@ -1095,8 +1106,9 @@ class _SettingsDialogState extends State<_SettingsDialog> {
           onPressed: () {
             final newConfig = AkamaiScanConfig(
               port: int.tryParse(_portController.text) ?? 443,
-              timeout: Duration(seconds: int.tryParse(_timeoutController.text) ?? 2),
-              maxWorkers: int.tryParse(_workersController.text) ?? 100,
+              timeout: Duration(seconds: int.tryParse(_timeoutController.text) ?? 4),
+              maxWorkers: int.tryParse(_workersController.text) ?? 8,
+              sni: _sniController.text.trim().toLowerCase(),
             );
             Navigator.pop(context, newConfig);
           },
