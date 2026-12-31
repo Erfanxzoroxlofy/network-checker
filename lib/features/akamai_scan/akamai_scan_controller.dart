@@ -138,7 +138,7 @@ class AkamaiScanController extends ChangeNotifier {
 
   /// Copy open IPs to clipboard format
   String getOpenIpsText() {
-    return _openIps.map((r) => r.ip).join('\n');
+    return _openIps.map((r) => r.ip).join(',');
   }
 
   /// Copy open IPs with details
